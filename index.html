@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="it"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Possesso pallanuoto</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:#06131f;color:#fff;font-family:system-ui,sans-serif;text-align:center;padding:12px;user-select:none}
+button{border:0;border-radius:16px;font:700 18px system-ui;color:#fff;background:#24445f;padding:14px;touch-action:manipulation}
+canvas{width:min(60vw,240px);aspect-ratio:1;background:#000;border-radius:8px;image-rendering:pixelated;margin:10px auto;display:block}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px auto;max-width:460px}
+.big{font-size:44px;padding:28px 0;background:#1565c0}
+#go{grid-column:1/-1;font-size:34px;padding:30px;background:#2e7d32}
+#go.on{background:#c62828}
+#st{min-height:20px;font-size:14px;color:#9fc3df}
+label{font-size:15px;display:block;margin:8px}
+</style></head><body>
+<button id="bt">Collega il pannello</button>
+<div id="st">Non collegato: puoi provare i pulsanti, vedi l'anteprima qui sotto.</div>
+<canvas id="cv" width="32" height="32"></canvas>
+<div class="row">
+<button class="big" data-s="28">28</button><button class="big" data-s="18">18</button>
+<button id="go">AVVIA</button>
+<button id="rs">Azzera</button><button id="off">Spegni schermo</button>
+</div>
+<label><input type="checkbox" id="nat"> Usa il contatore interno del pannello (se le cifre grandi vanno a scatti)</label>
+<label>Luminosità <input type="range" id="br" min="10" max="100" value="100"></label>
+<script>
+const $=id=>document.getElementById(id), ctx=$('cv').getContext('2d');
+let dev,wr,preset=28,left=28000,end=0,running=false,shown='',ack=null,lock=null,screenOn=true;
+const sleep=ms=>new Promise(r=>setTimeout(r,ms)), say=t=>$('st').textContent=t;
+const frame=(c,s,...p)=>Uint8Array.from([4+p.length,0,c,s,...p]);
+
+/* invii in fila: mai due scritture Bluetooth insieme */
+let queue=Promise.resolve();
+const enqueue=f=>queue=queue.then(f).catch(e=>say('Errore Bluetooth: '+e.message));
+const send=d=>enqueue(async()=>{if(wr)await wr.writeValueWithoutResponse(d)});
+
+const CRC=(()=>{const t=[];for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0}return t})();
+function crc32(d){let c=0xFFFFFFFF;for(const b of d)c=CRC[(c^b)&255]^(c>>>8);return (c^0xFFFFFFFF)>>>0}
+const le=(v,n)=>Array.from({length:n},(_,i)=>(v>>>(8*i))&255);
+function imagePacket(rgb){const n=rgb.length+16;
+  return Uint8Array.from([...le(n,2),2,0,0,...le(rgb.length,4),...le(crc32(rgb),4),0,0,12,...rgb])}
+
+/* cifre a 7 segmenti, 14x28 pixel */
+const SEG=['abcdef','bc','abged','abgcd','fgbc','afgcd','afgedc','abc','abcdefg','abcdfg'];
+const R={a:[0,0,14,4],g:[0,12,14,4],d:[0,24,14,4],f:[0,0,4,16],b:[10,0,4,16],e:[0,12,4,16],c:[10,12,4,16]};
+function draw(sec){
+  ctx.fillStyle='#000';ctx.fillRect(0,0,32,32);
+  ctx.fillStyle=sec<=5?'#ff0000':'#ffffff';
+  const s=String(sec).padStart(2,'0');
+  [1,17].forEach((x,i)=>{for(const k of SEG[+s[i]]){const [a,b,w,h]=R[k];ctx.fillRect(x+a,2+b,w,h)}});
+}
+function rgb(){const d=ctx.getImageData(0,0,32,32).data,o=new Uint8Array(3072);
+  for(let i=0,j=0;i<d.length;i+=4){o[j++]=d[i];o[j++]=d[i+1];o[j++]=d[i+2]}return o}
+
+let pending=null,busy=false;
+function pushImage(){
+  if(!wr||$('nat').checked)return;
+  pending=imagePacket(rgb());           /* conta solo l'ultimo numero: il ritardo non si accumula */
+  if(busy)return;busy=true;
+  enqueue(async()=>{
+    while(pending){const p=pending;pending=null;
+      const done=new Promise(r=>ack=r);
+      for(let i=0;i<p.length;i+=244){await wr.writeValueWithoutResponse(p.slice(i,i+244));await sleep(12)}
+      await Promise.race([done,sleep(500)]);
+    }
+  }).finally(()=>busy=false);
+}
+function show(force){
+  const sec=Math.ceil(left/1000);
+  if(!force&&sec===shown)return;
+  shown=sec;draw(sec);pushImage();
+}
+function native(mode){const s=Math.ceil(left/1000);send(frame(8,0x80,mode,Math.floor(s/60),s%60))}
+function setRun(v){
+  running=v;$('go').textContent=v?'STOP':'AVVIA';$('go').classList.toggle('on',v);
+  if(v){end=performance.now()+left;keepAwake()}
+}
+function beep(){try{const a=new AudioContext(),o=a.createOscillator();o.connect(a.destination);o.frequency.value=880;o.start();o.stop(a.currentTime+.8);o.onended=()=>a.close()}catch(e){} navigator.vibrate&&navigator.vibrate(600)}
+setInterval(()=>{if(!running)return;left=Math.max(0,end-performance.now());show();if(!left){setRun(false);beep()}},50);
+
+function load(s){preset=s;left=s*1000;if(running)end=performance.now()+left;show(true);if($('nat').checked)native(running?1:2)}
+document.querySelectorAll('[data-s]').forEach(b=>b.onclick=()=>load(+b.dataset.s));
+$('go').onclick=()=>{
+  if(running){left=Math.max(0,end-performance.now());setRun(false);if($('nat').checked)native(2)}
+  else{if(!left)left=preset*1000;setRun(true);if($('nat').checked)native(1);show(true)}
+};
+$('rs').onclick=()=>{setRun(false);load(preset);if($('nat').checked)native(0)};
+$('off').onclick=()=>{screenOn=!screenOn;send(frame(7,1,screenOn?1:0));$('off').textContent=screenOn?'Spegni schermo':'Accendi schermo'};
+$('br').onchange=e=>send(frame(4,0x80,+e.target.value));
+$('nat').onchange=()=>{setRun(false);left=preset*1000;if($('nat').checked){native(0)}else send(frame(4,1,1));show(true)};
+
+async function keepAwake(){try{lock=await navigator.wakeLock.request('screen')}catch(e){}}
+async function connect(){
+  say('Collegamento...');
+  const g=await dev.gatt.connect(), s=await g.getPrimaryService(0x00fa);
+  wr=await s.getCharacteristic(0xfa02);
+  const n=await s.getCharacteristic(0xfa03);await n.startNotifications();
+  n.addEventListener('characteristicvaluechanged',e=>{const v=e.target.value;if(v.byteLength>=5&&[1,3].includes(v.getUint8(4))&&ack)ack()});
+  send(frame(7,1,1));send(frame(4,0x80,+$('br').value));send(frame(4,1,1));
+  say('Collegato a '+dev.name);show(true);
+}
+$('bt').onclick=async()=>{
+  if(!navigator.bluetooth){say('Questo browser non usa il Bluetooth: apri la pagina in Chrome su Android, da un indirizzo https.');return}
+  try{
+    dev=await navigator.bluetooth.requestDevice({filters:[{namePrefix:'IDM-'}],optionalServices:[0x00fa]});
+    dev.addEventListener('gattserverdisconnected',()=>{wr=null;say('Scollegato: tocca "Collega il pannello".')});
+    await connect();
+  }catch(e){say('Non collegato: '+e.message)}
+};
+show(true);
+</script></body></html>
